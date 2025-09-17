@@ -104,6 +104,8 @@ func (configgen *ConfigGeneratorImpl) buildWaypointInboundClusters(
 	clusters = append(clusters, GetMainInternalCluster(), GetEncapCluster(proxy))
 	// Creates per-VIP load balancing upstreams.
 	clusters = append(clusters, cb.buildWaypointInboundVIP(proxy, svcs, push.Mesh)...)
+	// Creates dynamic forward proxy clusters for wildcarded services.
+	clusters = append(clusters, cb.buildWaypointInboundDFP(proxy, svcs, push.Mesh)...)
 
 	// Upstream of the "encap" listener.
 	if features.EnableAmbientMultiNetwork && isEastWestGateway(proxy) {
@@ -243,6 +245,20 @@ func (cb *ClusterBuilder) buildWaypointInboundVIPCluster(
 	return localCluster.build()
 }
 
+// `inbound-vip||hostname|port`. EDS routing to the internal listener for each pod in the VIP.
+func (cb *ClusterBuilder) buildWaypointInboundDFPCluster(
+	proxy *model.Proxy,
+	svc *model.Service,
+	port model.Port,
+	subset string,
+	mesh *meshconfig.MeshConfig,
+	policy *networking.TrafficPolicy,
+	drConfig *config.Config,
+) *cluster.Cluster {
+	// TODO(jaellio): TODO: Add support for DestinationRule configuration
+	return cb.buildDFPCluster(svc)
+}
+
 func buildWaypointTLSContext(opts *buildClusterOpts, tls *networking.ClientTLSSettings) *tlsv3.UpstreamTlsContext {
 	if tls == nil {
 		return nil
@@ -277,7 +293,6 @@ func buildWaypointTLSContext(opts *buildClusterOpts, tls *networking.ClientTLSSe
 // `inbound-vip|protocol|hostname|port`. EDS routing to the internal listener for each pod in the VIP.
 func (cb *ClusterBuilder) buildWaypointInboundVIP(proxy *model.Proxy, svcs map[host.Name]*model.Service, mesh *meshconfig.MeshConfig) []*cluster.Cluster {
 	clusters := []*cluster.Cluster{}
-
 	for _, svc := range svcs {
 		for _, port := range svc.Ports {
 			if port.Protocol == protocol.UDP {
@@ -287,6 +302,10 @@ func (cb *ClusterBuilder) buildWaypointInboundVIP(proxy *model.Proxy, svcs map[h
 				// East-west gateways don't respect DestinationRule, so don't read it here
 				// TODO: Confirm this decision
 				clusters = append(clusters, cb.buildWaypointInboundVIPCluster(proxy, svc, *port, "tcp", mesh, nil, nil))
+				continue
+			}
+			if svc.Hostname.IsWildCarded() {
+				log.Debugf("skip building waypoint inbound VIP cluster for wildcard host %s:%d", svc.Hostname, port.Port)
 				continue
 			}
 			cfg := cb.sidecarScope.DestinationRule(model.TrafficDirectionInbound, proxy, svc.Hostname).GetRule()
@@ -306,6 +325,35 @@ func (cb *ClusterBuilder) buildWaypointInboundVIP(proxy *model.Proxy, svcs map[h
 				if port.Protocol.IsUnsupported() || port.Protocol.IsHTTP() {
 					clusters = append(clusters, cb.buildWaypointInboundVIPCluster(proxy, svc, *port, "http/"+ss.Name, mesh, policy, cfg))
 				}
+			}
+		}
+	}
+	return clusters
+}
+
+// `inbound-vip|protocol|hostname|port`. EDS routing to the internal listener for each pod in the VIP.
+func (cb *ClusterBuilder) buildWaypointInboundDFP(proxy *model.Proxy, svcs map[host.Name]*model.Service, mesh *meshconfig.MeshConfig) []*cluster.Cluster {
+	clusters := []*cluster.Cluster{}
+
+	for _, svc := range svcs {
+		// only wildcarded services get DFP clusters
+		// TODO(jaellio): Do we need to verify the resolution is DYNAMIC_DNS? Or is it sufficient to check wildcarded?
+		if !svc.Hostname.IsWildCarded() || isEastWestGateway(proxy) {
+			log.Debugf("skip building waypoint inbound DFP cluster for svc %s/%s", svc.Attributes.Namespace, svc.Attributes.Name)
+			continue
+		}
+		for _, port := range svc.Ports {
+			if port.Protocol != protocol.HTTP {
+				log.Debugf("skip building waypoint inbound DFP cluster for non-HTTP port %s:%d", svc.Hostname, port.Port)
+				continue
+			}
+			cfg := cb.sidecarScope.DestinationRule(model.TrafficDirectionInbound, proxy, svc.Hostname).GetRule()
+			dr := CastDestinationRule(cfg)
+			policy, _ := util.GetPortLevelTrafficPolicy(dr.GetTrafficPolicy(), port)
+			clusters = append(clusters, cb.buildWaypointInboundDFPCluster(proxy, svc, *port, "http", mesh, policy, cfg))
+			for _, ss := range dr.GetSubsets() {
+				policy = util.MergeSubsetTrafficPolicy(dr.GetTrafficPolicy(), ss.GetTrafficPolicy(), port)
+				clusters = append(clusters, cb.buildWaypointInboundDFPCluster(proxy, svc, *port, "http/"+ss.Name, mesh, policy, cfg))
 			}
 		}
 	}
