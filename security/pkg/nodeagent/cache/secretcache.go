@@ -47,6 +47,74 @@ var (
 	totalTimeout = time.Second * 10
 )
 
+// isPathInSymlink checks if any part of the file path is a symlink
+func (sc *SecretManagerClient) isPathInSymlink(filePath string) bool {
+	// First check if the file itself is a symlink
+	fileInfo, err := os.Lstat(filePath)
+	if err == nil && fileInfo.Mode()&os.ModeSymlink != 0 {
+		return true
+	}
+
+	// Then check parent directories up to the root
+	dir := filepath.Dir(filePath)
+	for dir != "." && dir != "/" && dir != filepath.Dir(dir) {
+		fileInfo, err := os.Lstat(dir)
+		if err != nil {
+			break
+		}
+		if fileInfo.Mode()&os.ModeSymlink != 0 {
+			return true
+		}
+		dir = filepath.Dir(dir)
+	}
+	return false
+}
+
+// findSymlinkInPath finds the symlink component in a file path
+func (sc *SecretManagerClient) findSymlinkInPath(filePath string) string {
+	// First check if the file itself is a symlink
+	fileInfo, err := os.Lstat(filePath)
+	if err == nil && fileInfo.Mode()&os.ModeSymlink != 0 {
+		return filePath
+	}
+
+	// Then check parent directories up to the root
+	dir := filepath.Dir(filePath)
+	for dir != "." && dir != "/" && dir != filepath.Dir(dir) {
+		fileInfo, err := os.Lstat(dir)
+		if err != nil {
+			break
+		}
+		if fileInfo.Mode()&os.ModeSymlink != 0 {
+			return dir
+		}
+		dir = filepath.Dir(dir)
+	}
+	return ""
+}
+
+// resolveSymlink resolves a symlink to its target path and determines if it's a directory
+func (sc *SecretManagerClient) resolveSymlink(symlinkPath string) (string, bool, error) {
+	targetPath, err := os.Readlink(symlinkPath)
+	if err != nil {
+		return "", false, err
+	}
+
+	// If target is relative, make it absolute relative to the symlink's directory
+	if !filepath.IsAbs(targetPath) {
+		symlinkDir := filepath.Dir(symlinkPath)
+		targetPath = filepath.Join(symlinkDir, targetPath)
+	}
+
+	// Check if target is a directory
+	fileInfo, err := os.Stat(targetPath)
+	if err != nil {
+		return targetPath, false, err
+	}
+
+	return targetPath, fileInfo.IsDir(), nil
+}
+
 const (
 	// firstRetryBackOffDuration is the initial backoff time interval when hitting
 	// non-retryable error in CSR request or while there is an error in reading file mounts.
@@ -161,6 +229,8 @@ var _ security.SecretManager = &SecretManagerClient{}
 type FileCert struct {
 	ResourceName string
 	Filename     string
+	// For symlinks, this stores the resolved target path
+	TargetPath string
 }
 
 // NewSecretManagerClient creates a new SecretManagerClient.
@@ -267,6 +337,10 @@ func (sc *SecretManagerClient) GenerateSecret(resourceName string) (secret *secu
 		}
 	}()
 
+	t0 := time.Now()
+	sc.generateMutex.Lock()
+	defer sc.generateMutex.Unlock()
+
 	// First try to generate secret from file.
 	if sdsFromFile, ns, err := sc.generateFileSecret(resourceName); sdsFromFile {
 		if err != nil {
@@ -279,10 +353,6 @@ func (sc *SecretManagerClient) GenerateSecret(resourceName string) (secret *secu
 	if ns != nil {
 		return ns, nil
 	}
-
-	t0 := time.Now()
-	sc.generateMutex.Lock()
-	defer sc.generateMutex.Unlock()
 
 	// Now that we got the lock, look at cache again before sending request to avoid overwhelming CA
 	ns = sc.getCachedSecret(resourceName)
@@ -319,7 +389,97 @@ func (sc *SecretManagerClient) GenerateSecret(resourceName string) (secret *secu
 	return ns, nil
 }
 
+// addSymlinkWatcher adds watchers for both the symlink and its target
+func (sc *SecretManagerClient) addSymlinkWatcher(filePath string, resourceName string) error {
+	sc.certMutex.Lock()
+	defer sc.certMutex.Unlock()
+
+	absFilePath, err := filepath.Abs(filePath)
+	if err != nil {
+		cacheLog.Errorf("%v: error finding absolute path of file %s, retrying watches: %v", resourceName, filePath, err)
+		return err
+	}
+
+	// Find the symlink in the path
+	symlinkPath := sc.findSymlinkInPath(absFilePath)
+	if symlinkPath == "" {
+		cacheLog.Errorf("%v: no symlink found in path %s", resourceName, absFilePath)
+		return fmt.Errorf("no symlink found in path")
+	}
+
+	// Resolve the symlink
+	targetPath, _, err := sc.resolveSymlink(symlinkPath)
+	if err != nil {
+		cacheLog.Errorf("%v: error resolving symlink %s: %v", resourceName, symlinkPath, err)
+		return err
+	}
+
+	key := FileCert{
+		ResourceName: resourceName,
+		Filename:     absFilePath,
+		TargetPath:   targetPath,
+	}
+
+	// Check if we're already watching this symlink
+	if _, alreadyWatching := sc.fileCerts[key]; alreadyWatching {
+		cacheLog.Debugf("already watching symlink for %s", absFilePath)
+		return nil
+	}
+
+	// Store symlink information
+	sc.fileCerts[key] = struct{}{}
+
+	// Add watcher for the symlink itself
+	cacheLog.Infof("adding watcher for symlink certificate %s -> %s", absFilePath, targetPath)
+	if err := sc.certWatcher.Add(symlinkPath); err != nil {
+		cacheLog.Errorf("%v: error adding watcher for symlink %v, retrying watches: %v", resourceName, symlinkPath, err)
+		delete(sc.fileCerts, key)
+		numFileWatcherFailures.Increment()
+		return err
+	}
+
+	// Add watcher for the parent directory to detect when the symlink directory is removed/recreated
+	parentDir := filepath.Dir(symlinkPath)
+	if err := sc.certWatcher.Add(parentDir); err != nil {
+		cacheLog.Errorf("%v: error adding watcher for symlink parent directory %v, retrying watches: %v", resourceName, parentDir, err)
+		// Don't fail completely, we can still watch the symlink
+	}
+
+	// Also watch the grandparent directory to detect when the symlink directory itself is removed
+	grandParentDir := filepath.Dir(parentDir)
+	if grandParentDir != parentDir && grandParentDir != "." {
+		if err := sc.certWatcher.Add(grandParentDir); err != nil {
+			cacheLog.Errorf("%v: error adding watcher for symlink grandparent directory %v, retrying watches: %v", resourceName, grandParentDir, err)
+			// Don't fail completely, we can still watch the symlink
+		}
+	}
+
+	// Add watcher for the target
+	if err := sc.certWatcher.Add(targetPath); err != nil {
+		cacheLog.Errorf("%v: error adding watcher for symlink target %v, retrying watches: %v", resourceName, targetPath, err)
+		// Don't fail completely, we can still watch the symlink
+	}
+
+	return nil
+}
+
 func (sc *SecretManagerClient) addFileWatcher(file string, resourceName string) {
+	// Check if the file or any part of its path is a symlink
+	if sc.isPathInSymlink(file) {
+		if err := sc.addSymlinkWatcher(file, resourceName); err == nil {
+			return
+		}
+		// Retry symlink watcher
+		go func() {
+			b := backoff.NewExponentialBackOff(backoff.DefaultOption())
+			_ = b.RetryWithContext(context.TODO(), func() error {
+				err := sc.addSymlinkWatcher(file, resourceName)
+				return err
+			})
+		}()
+		return
+	}
+
 	// Try adding file watcher and if it fails start a retry loop.
 	if err := sc.tryAddFileWatcher(file, resourceName); err == nil {
 		return
@@ -350,6 +510,7 @@ func (sc *SecretManagerClient) tryAddFileWatcher(file string, resourceName strin
 	key := FileCert{
 		ResourceName: resourceName,
 		Filename:     file,
+		TargetPath:   "", // Empty for regular files
 	}
 	if _, alreadyWatching := sc.fileCerts[key]; alreadyWatching {
 		cacheLog.Debugf("already watching file for %s", file)
@@ -417,6 +578,9 @@ func (sc *SecretManagerClient) generateRootCertFromExistingFile(rootCertPath, re
 		if len(errs) > 0 {
 			cacheLog.Errorf("failed to parse some certs from file %s: %v", rootCertPath, errs)
 		}
+
+		cacheLog.Infof("loaded root certificate from file %s", rootCertPath)
+
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), totalTimeout)
@@ -470,6 +634,8 @@ func (sc *SecretManagerClient) keyCertSecretItem(cert, key, resource string) (*s
 		cacheLog.Errorf("failed to extract expiration time in the certificate loaded from file: %v", err)
 		return nil, fmt.Errorf("failed to extract expiration time in the certificate loaded from file: %v", err)
 	}
+
+	cacheLog.Infof("loaded certificate chain from file %s", cert)
 
 	return &security.SecretItem{
 		CertificateChain: certChain,
@@ -569,7 +735,6 @@ func (sc *SecretManagerClient) generateFileSecret(resourceName string) (bool, *s
 			numFileSecretFailures.Increment()
 			return sdsFromFile, nil, err
 		}
-		cacheLog.WithLabels("resource", resourceName).Info("read certificate from file")
 		// We do not register the secret. Unlike on-demand CSRs, there is nothing we can do if a file
 		// cert expires; there is no point sending an update when its near expiry. Instead, a
 		// separate file watcher will ensure if the file changes we trigger an update.
@@ -722,6 +887,10 @@ func (sc *SecretManagerClient) handleFileWatch() {
 			}
 			sc.certMutex.RUnlock()
 			cacheLog.Infof("event for file certificate %s : %s, pushing to proxy", event.Name, event.Op.String())
+
+			// Handle symlink events first and track which resources need updates
+			updatedResources := sc.handleSymlinkEvent(event, resources)
+
 			// If it is remove event - cleanup from file certs so that if it is added again, we can watch.
 			// The cleanup should happen first before triggering callbacks, as the callbacks are async and
 			// we may get generate call before cleanup is done and we will end up not watching the file.
@@ -736,12 +905,11 @@ func (sc *SecretManagerClient) handleFileWatch() {
 				}
 				sc.certMutex.Unlock()
 			}
-			// Trigger callbacks for all resources referencing this file. This is practically always
-			// a single resource.
-			for k := range resources {
-				if k.Filename == event.Name {
-					sc.OnSecretUpdate(k.ResourceName)
-				}
+
+			// Trigger callbacks for all resources that need updates
+			for resourceName := range updatedResources {
+				cacheLog.Infof("triggering certificate update for resource %s due to file change: %s (event: %s)", resourceName, event.Name, event.Op.String())
+				sc.OnSecretUpdate(resourceName)
 			}
 		case err, ok := <-sc.certWatcher.Errors:
 			// Channel is closed.
@@ -750,6 +918,91 @@ func (sc *SecretManagerClient) handleFileWatch() {
 			}
 			numFileWatcherFailures.Increment()
 			cacheLog.Errorf("certificate watch error: %v", err)
+		}
+	}
+}
+
+// handleSymlinkEvent handles file system events for symlinks and returns resources that need updates
+func (sc *SecretManagerClient) handleSymlinkEvent(event fsnotify.Event, resources map[FileCert]struct{}) map[string]struct{} {
+	updatedResources := make(map[string]struct{})
+
+	// Check if this event is for a symlink we're watching
+	for fc := range resources {
+		// Only process symlinks (those with TargetPath set)
+		if fc.TargetPath == "" {
+			continue
+		}
+
+		// Check if the event is for the symlink itself, its target, or its parent/grandparent directory
+		parentDir := filepath.Dir(fc.Filename)
+		grandParentDir := filepath.Dir(parentDir)
+		if fc.Filename == event.Name || fc.TargetPath == event.Name || parentDir == event.Name || grandParentDir == event.Name {
+			cacheLog.Infof("symlink event for %s (symlink: %s, target: %s, parent: %s, grandparent: %s): %s",
+				event.Name, fc.Filename, fc.TargetPath, parentDir, grandParentDir, event.Op.String())
+
+			// If the symlink itself, its parent directory, or grandparent directory changed (removed/recreated), we need to re-resolve it
+			if (fc.Filename == event.Name || parentDir == event.Name || grandParentDir == event.Name) && (isRemove(event) || isCreate(event)) {
+				cacheLog.Infof("handling symlink change for resource %s", fc.ResourceName)
+				sc.handleSymlinkChange(fc)
+			}
+
+			// Only trigger updates for symlink file changes or directory changes, not target file changes
+			// This prevents duplicate updates when both symlink and target files change
+			if fc.Filename == event.Name || parentDir == event.Name || grandParentDir == event.Name {
+				updatedResources[fc.ResourceName] = struct{}{}
+			}
+		}
+	}
+
+	// Also check for regular files
+	for fc := range resources {
+		// Only process regular files (those without TargetPath set)
+		if fc.TargetPath != "" {
+			continue
+		}
+
+		// For regular files, trigger on file changes
+		if fc.Filename == event.Name {
+			updatedResources[fc.ResourceName] = struct{}{}
+		}
+	}
+
+	return updatedResources
+}
+
+// handleSymlinkChange handles when a symlink is removed and recreated
+func (sc *SecretManagerClient) handleSymlinkChange(fc FileCert) {
+	sc.certMutex.Lock()
+	defer sc.certMutex.Unlock()
+
+	// Find the symlink directory path (not the file path)
+	symlinkDir := filepath.Dir(fc.Filename)
+
+	// Try to re-resolve the symlink directory
+	newTargetPath, _, err := sc.resolveSymlink(symlinkDir)
+	if err != nil {
+		cacheLog.Errorf("failed to re-resolve symlink directory %s: %v", symlinkDir, err)
+		// Don't return early, we still want to update the entry with the old target
+		newTargetPath = fc.TargetPath
+	}
+
+	// Update the symlink info in the fileCerts map
+	// First remove the old entry
+	delete(sc.fileCerts, fc)
+
+	// Create new entry with updated target
+	newFc := FileCert{
+		ResourceName: fc.ResourceName,
+		Filename:     fc.Filename,
+		TargetPath:   newTargetPath,
+	}
+	sc.fileCerts[newFc] = struct{}{}
+
+	// If the target changed, add watcher for the new target
+	if newTargetPath != fc.TargetPath {
+		cacheLog.Infof("symlink target changed from %s to %s", fc.TargetPath, newTargetPath)
+		if err := sc.certWatcher.Add(newTargetPath); err != nil {
+			cacheLog.Errorf("error adding watcher for new symlink target %s: %v", newTargetPath, err)
 		}
 	}
 }
